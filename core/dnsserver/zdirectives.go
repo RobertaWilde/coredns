@@ -50,6 +50,7 @@ var Directives = []string{
 	"dnssec",
 	"tls",
 	"minimal",
+	"pad",
 	"template",
 	"transfer",
 	"dynupdate",
