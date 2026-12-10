@@ -203,7 +203,11 @@ func (p *Proxy) lookupDNS(ctx context.Context, state request.Request, opts Optio
 	var ret *dns.Msg
 	pc.c.SetReadDeadline(time.Now().Add(p.readTimeout))
 	for {
-		ret, err = pc.c.ReadMsg()
+		if wire != nil {
+			ret, err = readGuardedResponse(pc.c)
+		} else {
+			ret, err = pc.c.ReadMsg()
+		}
 		if err != nil {
 			if p.transport.transportTypeFromConn(pc) == typeUDP &&
 				((ret == nil && errors.Is(err, dns.ErrShortRead)) ||

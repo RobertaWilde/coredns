@@ -3,7 +3,9 @@ package dnsutil
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
+	"github.com/coredns/coredns/plugin/pkg/compression"
 	"github.com/miekg/dns"
 )
 
@@ -17,6 +19,10 @@ func UnpackRequest(msg []byte) (*dns.Msg, error) {
 	}
 	if dns.DefaultMsgAcceptFunc(header) != dns.MsgAccept {
 		return nil, errRequestRejected
+	}
+
+	if report := compression.Default().CheckMessage(msg); !report.Valid() {
+		return nil, fmt.Errorf("dnsutil: unsafe DNS compression pointer: %w", report.Result)
 	}
 
 	request := new(dns.Msg)

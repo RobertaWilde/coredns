@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/coredns/coredns/plugin/pkg/compression"
 	"github.com/coredns/coredns/plugin/pkg/dnsutil"
 
 	"github.com/miekg/dns"
@@ -146,6 +147,9 @@ func toMsgWire(r io.ReadCloser) (*dns.Msg, []byte, error) {
 	buf, err := io.ReadAll(http.MaxBytesReader(nil, r, maxDNSQuerySize))
 	if err != nil {
 		return nil, nil, err
+	}
+	if report := compression.Default().CheckMessage(buf); !report.Valid() {
+		return nil, buf, fmt.Errorf("doh: unsafe DNS compression pointer: %w", report.Result)
 	}
 	m := new(dns.Msg)
 	err = m.Unpack(buf)

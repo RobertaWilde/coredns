@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid76718",
+  "B": "/home/dev/feedback/uid76718",
+  "sha": "b9da693877e982850b93fc51189acbcaa0060d1a",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "coredns",
+    "repo": "coredns",
+    "sha": "b9da693877e982850b93fc51189acbcaa0060d1a"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "coredns",
+    "cloneUrl": "https://github.com/RobertaWilde/coredns.git"
+  },
+  "at": "2026-12-10T16:40:02.892Z"
+}

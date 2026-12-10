@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coredns/coredns/plugin/pkg/compression"
 	"github.com/coredns/coredns/plugin/pkg/transport"
 
 	"github.com/miekg/dns"
@@ -445,6 +446,11 @@ func (t *doqTransport) exchange(ctx context.Context, msg *dns.Msg, timeout time.
 		if queryCtx.Err() != nil {
 			return nil, localAddr, queryCtx.Err()
 		}
+		return nil, localAddr, err
+	}
+	if report := compression.Default().CheckMessage(responseWire); !report.Valid() {
+		err = fmt.Errorf("%w: unsafe compression pointer: %w", errDoQProtocol, report.Result)
+		t.retire(c, doqProtocolError, err.Error(), true)
 		return nil, localAddr, err
 	}
 	if err = expectDOQFIN(stream); err != nil {
