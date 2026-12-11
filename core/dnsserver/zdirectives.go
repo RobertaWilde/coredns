@@ -45,6 +45,7 @@ var Directives = []string{
 	"rewrite",
 	"autopath",
 	"acl",
+	"ratelimit",
 	"cache",
 	"header",
 	"dnssec",
