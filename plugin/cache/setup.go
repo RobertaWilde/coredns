@@ -3,6 +3,8 @@ package cache
 import (
 	"errors"
 	"fmt"
+	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/coredns/caddy"
 	"github.com/coredns/coredns/core/dnsserver"
 	"github.com/coredns/coredns/plugin"
+	"github.com/coredns/coredns/plugin/metadata"
 	"github.com/coredns/coredns/plugin/pkg/cache"
 	clog "github.com/coredns/coredns/plugin/pkg/log"
 )
@@ -311,6 +314,12 @@ func cacheParse(c *caddy.Controller) (*Cache, error) {
 					return nil, c.ArgErr()
 				}
 				ca.keepttl = true
+			case "customer":
+				cc, err := parseCustomerBlock(c)
+				if err != nil {
+					return nil, err
+				}
+				ca.customer = cc
 			default:
 				return nil, c.ArgErr()
 			}
@@ -357,4 +366,69 @@ func parseServeStaleRecheck(value string) (time.Duration, error) {
 		return 0, errors.New("serve_stale failure recheck cannot exceed 5 minutes")
 	}
 	return recheck, nil
+}
+
+// parseCustomerBlock parses the optional per-customer isolation block:
+//
+//	customer {
+//	    default <id>
+//	    metadata <plugin/label>
+//	    ip <CIDR> <customer-id> [ip <CIDR> <customer-id> ...]
+//	}
+//
+// Every identity source is trusted infrastructure state: IP rules describe the
+// transport peer network and the metadata label is populated by a plugin that
+// authenticated the client. No token from the DNS message is accepted.
+func parseCustomerBlock(c *caddy.Controller) (*customerConfig, error) {
+	cc := &customerConfig{defaultID: defaultCustomerID}
+
+	for c.NextBlock() {
+		switch c.Val() {
+		case "default":
+			args := c.RemainingArgs()
+			if len(args) != 1 {
+				return nil, c.ArgErr()
+			}
+			id := NormalizeCustomerID(args[0])
+			if id == "" {
+				return nil, c.Errf("invalid default customer id %q: allowed characters are letters, digits, '-', '_' and '.' (max %d)", args[0], maxCustomerIDLen)
+			}
+			cc.defaultID = id
+		case "metadata":
+			args := c.RemainingArgs()
+			if len(args) != 1 {
+				return nil, c.ArgErr()
+			}
+			if !metadata.IsLabel(args[0]) {
+				return nil, c.Errf("metadata label must be shaped plugin/name, got %q", args[0])
+			}
+			cc.metadataLabel = args[0]
+		case "ip":
+			args := c.RemainingArgs()
+			if len(args) != 2 {
+				return nil, c.ArgErr()
+			}
+			_, network, err := net.ParseCIDR(args[0])
+			if err != nil {
+				return nil, c.Errf("invalid customer IP network %q: %v", args[0], err)
+			}
+			id := NormalizeCustomerID(args[1])
+			if id == "" {
+				return nil, c.Errf("invalid customer id %q: allowed characters are letters, digits, '-', '_' and '.' (max %d)", args[1], maxCustomerIDLen)
+			}
+			cc.ipRules = append(cc.ipRules, customerIPRule{network: network, id: id})
+		default:
+			return nil, c.ArgErr()
+		}
+	}
+
+	// Most specific prefix first so resolution is deterministic even when
+	// operator rules overlap. matchIP also picks the longest match, but this
+	// keeps the configured order sensible for inspection.
+	sort.SliceStable(cc.ipRules, func(i, j int) bool {
+		onesI, _ := cc.ipRules[i].network.Mask.Size()
+		onesJ, _ := cc.ipRules[j].network.Mask.Size()
+		return onesI > onesJ
+	})
+	return cc, nil
 }

@@ -35,15 +35,21 @@ func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) 
 	now := c.now()
 	server := metrics.WithServer(ctx)
 
+	// Resolve the trusted customer partition once for this request. The identity
+	// comes from operator-configured network mapping or authenticated metadata,
+	// never from the DNS message, so a forged customer label cannot select
+	// another customer's partition.
+	tenant := c.CustomerID(ctx, state)
+
 	// A DO=1 acquisition can also answer DO=0 clients. A DO=0 entry cannot
 	// answer DO=1: that miss upgrades the shared slot without forcing DO on
 	// ordinary misses. Failures are shared the other way, see item.servesDO.
 
-	i := c.getIfNotStale(now, state, server)
+	i := c.getIfNotStaleForTenant(now, state, server, tenant)
 	if i == nil {
 		refreshState := authenticatedRefreshState(state)
 		crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: refreshState, server: server, do: do, ad: ad, cd: cd,
-			nexcept: c.nexcept, pexcept: c.pexcept, wildcardFunc: wildcardFunc(ctx)}
+			nexcept: c.nexcept, pexcept: c.pexcept, wildcardFunc: wildcardFunc(ctx), tenant: tenant}
 		ret, err := c.doRefresh(ctx, refreshState, crr)
 		// The next plugin can fail without writing a response, e.g. forward when
 		// the upstream times out. In that case the failure never reaches
@@ -145,6 +151,8 @@ func (c *Cache) tryPrefetch(ctx context.Context, i *item, server string, req *dn
 	}
 	cw := newPrefetchResponseWriter(server, req, do, cd, c)
 	cw.refreshItem = i
+	// Refresh the same customer partition that owns the popular entry.
+	cw.tenant = i.tenant
 	cw.state = dnssecRefreshState(cw.state, i.do)
 	go func() {
 		refreshed := c.doPrefetch(ctx, cw, i, now, stale)
@@ -171,7 +179,7 @@ func (c *Cache) doPrefetch(ctx context.Context, cw *ResponseWriter, i *item, now
 	// When prefetching we loose the item i, and with it the frequency
 	// that we've gathered sofar. See we copy the frequencies info back
 	// into the new item that was stored in the cache.
-	if i1 := c.exists(cw.state.Name(), cw.state.QType(), cw.state.QClass(), cw.cd); i1 != nil {
+	if i1 := c.existsForTenant(cw.tenant, cw.state.Name(), cw.state.QType(), cw.state.QClass(), cw.cd); i1 != nil {
 		i1.Reset(now, i.Hits())
 	}
 	return true
@@ -262,15 +270,23 @@ func dnssecRefreshState(state request.Request, do bool) request.Request {
 // Name implements the Handler interface.
 func (c *Cache) Name() string { return "cache" }
 
-// getIfNotStale returns an item if it exists in the cache and has not expired.
+// getIfNotStale returns an item from the legacy global partition if it exists
+// and has not expired. It is kept for the package's white-box tests and direct
+// internal callers; request handling uses getIfNotStaleForTenant.
 func (c *Cache) getIfNotStale(now time.Time, state request.Request, server string) *item {
-	k := hash(state.Name(), state.QType(), state.QClass(), state.Req.CheckingDisabled)
+	return c.getIfNotStaleForTenant(now, state, server, "")
+}
+
+// getIfNotStaleForTenant returns an item from the given customer partition if
+// it exists in the cache and has not expired.
+func (c *Cache) getIfNotStaleForTenant(now time.Time, state request.Request, server string, tenant string) *item {
+	k := cacheKey(tenant, state.Name(), state.QType(), state.QClass(), state.Req.CheckingDisabled)
 	cacheRequests.WithLabelValues(server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 
 	if c.preferPositive && c.staleUpTo > 0 {
 		if i, ok := c.pcache.Get(k); ok {
 			i = i.answeringItem(state)
-			if i != nil {
+			if i != nil && i.tenant == tenant {
 				if i.withinLifetime(now, c.staleUpTo) {
 					cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 					return i
@@ -280,12 +296,12 @@ func (c *Cache) getIfNotStale(now time.Time, state request.Request, server strin
 	}
 
 	if i, ok := c.ncache.Get(k); ok {
-		if i.matches(state) && i.withinLifetime(now, c.staleUpTo) {
+		if i.tenant == tenant && i.matches(state) && i.withinLifetime(now, c.staleUpTo) {
 			// SERVFAIL is transient; prefer a valid positive cache entry if one
 			// exists, so a cached SERVFAIL does not shadow a previously good answer.
 			if i.Rcode == dns.RcodeServerFailure {
 				if p, pok := c.pcache.Get(k); pok {
-					if p.matches(state) && p.withinLifetime(now, c.staleUpTo) {
+					if p.tenant == tenant && p.matches(state) && p.withinLifetime(now, c.staleUpTo) {
 						cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 						return p
 					}
@@ -296,7 +312,7 @@ func (c *Cache) getIfNotStale(now time.Time, state request.Request, server strin
 		}
 	}
 	if i, ok := c.pcache.Get(k); ok {
-		if i.matches(state) && i.withinLifetime(now, c.staleUpTo) {
+		if i.tenant == tenant && i.matches(state) && i.withinLifetime(now, c.staleUpTo) {
 			cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 			return i
 		}
@@ -307,7 +323,13 @@ func (c *Cache) getIfNotStale(now time.Time, state request.Request, server strin
 
 // exists unconditionally returns an item if it exists in the cache.
 func (c *Cache) exists(name string, qtype, qclass uint16, cd bool) *item {
-	k := hash(name, qtype, qclass, cd)
+	return c.existsForTenant("", name, qtype, qclass, cd)
+}
+
+// existsForTenant unconditionally returns an item in the given customer
+// partition if it exists in the cache.
+func (c *Cache) existsForTenant(tenant, name string, qtype, qclass uint16, cd bool) *item {
+	k := cacheKey(tenant, name, qtype, qclass, cd)
 	if i, ok := c.ncache.Get(k); ok {
 		return i
 	}

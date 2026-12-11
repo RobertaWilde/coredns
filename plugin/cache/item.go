@@ -23,9 +23,10 @@ type item struct {
 	Ns                 []dns.RR
 	Extra              []dns.RR
 	wildcard           string
-	do                 bool  // DO used to acquire this response, not the response's DO bit.
-	answering          bool  // immutable result of validating that this item answers its question.
-	lastKnownGood      *item // answering item retained when a non-answer overwrites this success-cache key.
+	do                 bool   // DO used to acquire this response, not the response's DO bit.
+	answering          bool   // immutable result of validating that this item answers its question.
+	lastKnownGood      *item  // answering item retained when a non-answer overwrites this success-cache key.
+	tenant             string // trusted customer partition that owns this entry; "" is the legacy global space.
 
 	origTTL time.Duration
 	stored  time.Time
@@ -92,7 +93,7 @@ func (i *item) withLastKnownGood(answer *item) *item {
 		Rcode: i.Rcode, Authoritative: i.Authoritative,
 		AuthenticatedData: i.AuthenticatedData, RecursionAvailable: i.RecursionAvailable,
 		Answer: i.Answer, Ns: i.Ns, Extra: i.Extra,
-		wildcard: i.wildcard, do: i.do, answering: i.answering,
+		wildcard: i.wildcard, do: i.do, answering: i.answering, tenant: i.tenant,
 		lastKnownGood: answer, origTTL: i.origTTL, stored: i.stored,
 		Freq: i.Freq, refreshState: i.refreshState,
 	}

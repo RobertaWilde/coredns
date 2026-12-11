@@ -61,6 +61,10 @@ type Cache struct {
 	nexcept []string
 	bypass  []string // mutable authoritative zones discovered at startup
 
+	// customer configures trusted per-customer cache partitioning. nil keeps
+	// the legacy single shared key space.
+	customer *customerConfig
+
 	// Keep ttl option
 	keepttl bool
 
@@ -99,6 +103,12 @@ func New() *Cache {
 // Currently we do not cache Truncated, errors zone transfers or dynamic update messages.
 // qname holds the already lowercased qname.
 func key(qname string, m *dns.Msg, t response.Type, cd bool) (bool, uint64) {
+	return keyForTenant("", qname, m, t, cd)
+}
+
+// keyForTenant is key for a response stored in the given customer partition.
+// An empty tenant selects the legacy global key space.
+func keyForTenant(tenant, qname string, m *dns.Msg, t response.Type, cd bool) (bool, uint64) {
 	// We don't store truncated responses.
 	if m.Truncated {
 		return false, 0
@@ -133,7 +143,7 @@ func key(qname string, m *dns.Msg, t response.Type, cd bool) (bool, uint64) {
 		return false, 0
 	}
 
-	return true, hash(qname, m.Question[0].Qtype, m.Question[0].Qclass, cd)
+	return true, cacheKey(tenant, qname, m.Question[0].Qtype, m.Question[0].Qclass, cd)
 }
 
 func hasSOA(m *dns.Msg) bool {
@@ -343,6 +353,7 @@ type ResponseWriter struct {
 	ad         bool // When true the original request had the AD bit set.
 	prefetch   bool // When true write nothing back to the client.
 	remoteAddr net.Addr
+	tenant     string // Trusted customer partition resolved for this request; "" disables partitioning.
 
 	wildcardFunc func() string // function to retrieve wildcard name that synthesized the result.
 	lastResponse *dns.Msg      // last response after cache TTL and DNSSEC adjustments.
@@ -436,7 +447,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 	mt := cacheResponseType(res, w.now().UTC())
 
 	// key returns empty string for anything we don't want to cache.
-	hasKey, key := key(w.state.Name(), res, mt, w.cd)
+	hasKey, key := keyForTenant(w.tenant, w.state.Name(), res, mt, w.cd)
 
 	var duration time.Duration
 	switch mt {
@@ -523,6 +534,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, duration 
 			return
 		}
 		i := newItem(m, w.now(), duration)
+		i.tenant = w.tenant
 		i.do = acquiredDO
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
@@ -573,6 +585,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, duration 
 			}
 		}
 		i := newItem(m, w.now(), duration)
+		i.tenant = w.tenant
 		i.do = acquiredDO
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
@@ -620,6 +633,7 @@ func (w *ResponseWriter) refreshUnsignedFallback(m *dns.Msg, key uint64, mt resp
 	if !i.answering {
 		return
 	}
+	i.tenant = w.tenant
 	if w.wildcardFunc != nil {
 		i.wildcard = w.wildcardFunc()
 	}

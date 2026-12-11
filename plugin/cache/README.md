@@ -52,6 +52,11 @@ cache [TTL] [ZONES...] {
     servfail DURATION
     disable success|denial [ZONES...]
     keepttl
+    customer {
+        default ID
+        metadata PLUGIN/LABEL
+        ip CIDR ID [ip CIDR ID...]
+    }
 }
 ~~~
 
@@ -120,6 +125,51 @@ cache [TTL] [ZONES...] {
   to serve a consistent TTL to downstream clients. This is **NOT** recommended when CoreDNS is caching
   records it is not authoritative for because it could result in downstream clients using stale answers.
 
+* `customer` partitions the cache per customer so that queries from different customers never share
+  entries. See [Customer Isolation](#customer-isolation) for the identity sources, trust model and
+  hit-rate behavior.
+
+## Customer Isolation
+
+When one `cache` instance serves several customers (a shared resolver for multiple organizations,
+each with its own view of internal zones or upstream policy), a shared key space lets one customer's
+responses influence another's and fails privacy audits. The `customer` block names the trusted
+identity sources used to scope every cache key, for both the positive and denial caches and for
+prefetch and stale refreshes.
+
+The customer identity is resolved from trusted infrastructure only:
+
+* `ip CIDR ID` maps the transport peer address to a customer ID. The address comes from the socket;
+  when CoreDNS sits behind a proxy, enable the `proxyproto` plugin so the real client address is used.
+  Overlapping networks resolve to the longest prefix match.
+* `metadata PLUGIN/LABEL` reads a metadata value published by a plugin that authenticated the client
+  (for example a gateway that verified TSIG, mTLS or a signed token). The label must use the
+  `plugin/name` form.
+* `default ID` is the partition used when no source recognizes the client. It defaults to `default`.
+
+Resolution order is metadata, then longest-prefix IP match, then `default`. IDs are trimmed and
+lowercased and may contain only letters, digits, `-`, `_` and `.` (at most 64 characters); an invalid
+value is ignored and resolution continues with the next source.
+
+The customer ID is never taken from the DNS message: not from a query-name prefix, not from an EDNS
+option, and not from any question field. Those are client-controlled and can be forged. A request that
+carries a claimed customer identity in DNS data is still placed in the partition selected by its
+trusted source, so a forged identifier cannot read or pollute another customer's cache.
+
+The tenant is mixed into the cache key with an explicit length prefix and each stored item records its
+owning tenant, which is checked again on lookup. All partitions share the configured `success` and
+`denial` capacity and shards instead of running one fixed-size cache per customer, so partitioning
+does not fragment the memory budget. After warm-up a customer's repeated queries hit at the same rate
+as in the unpartitioned cache; only the first query for each customer/name pair is fetched upstream.
+`TestCustomerHitRateWithinAcceptableRange` in `customer_test.go` exercises a four-customer, 60-name
+workload and asserts the partitioned warm hit rate stays above 0.95 and no more than 10 percentage
+points below the shared-cache baseline.
+
+The trust boundary is the configured identity source: IP mapping relies on the network path (use
+trusted networks or PROXY protocol to prevent source-address spoofing), and the metadata label must be
+published only by a plugin that has authenticated the request. Do not point `metadata` at a label a
+client-influenced plugin can set.
+
 ## Capacity and Eviction
 
 If **CAPACITY** _is not_ specified, the default cache size is 9984 per cache. The minimum allowed cache size is 1024.
@@ -184,5 +234,37 @@ example.org {
     cache {
         disable denial sub.example.org
     }
+}
+~~~
+
+Serve multiple customers from one cache with network-derived identities; each
+customer gets an isolated key partition while the cache capacity is shared:
+
+~~~ corefile
+. {
+    cache {
+        customer {
+            default anonymous
+            ip 10.0.0.0/8 acme
+            ip 10.1.0.0/16 beta
+        }
+    }
+    forward . 10.0.0.1:53
+}
+~~~
+
+When an authenticated upstream plugin publishes the customer in metadata, use
+that label instead of (or in addition to) IP mapping:
+
+~~~ corefile
+. {
+    metadata
+    cache {
+        customer {
+            metadata auth/customer
+            default anonymous
+        }
+    }
+    forward . 10.0.0.1:53
 }
 ~~~
